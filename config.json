@@ -1,0 +1,9 @@
+{
+  "host": "127.0.0.1",
+  "port": 8000,
+  "username": "admin",
+  "password": "secret_password_18",
+  "db_path": "app.db",
+  "poll_interval_seconds": 2,
+  "log_file": "journal.log"
+}
