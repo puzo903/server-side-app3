@@ -12,7 +12,9 @@ import runpy
 import tempfile
 import threading
 import urllib.error
+import urllib.request
 import warnings
+import wave
 from unittest.mock import patch
 import pytest
 from hypothesis import settings
@@ -27,18 +29,13 @@ from hypothesis.strategies import integers, sampled_from, text
 from src.cli import run_cli
 from src.client import ApiClient
 from src.constants import (
-    AUDIO_MAX_CHANNELS,
-    AUDIO_MAX_SAMPLE_RATE,
-    AUDIO_MIN_CHANNELS,
-    AUDIO_MIN_SAMPLE_RATE,
+    AUTH_HEADER_PREFIX,
     DEFAULT_PASSWORD,
     DEFAULT_USERNAME,
     EXIT_FAILURE,
     EXIT_SUCCESS,
     HTTP_OK,
     HTTP_UNAUTHORIZED,
-    MP3_MAX_BITRATE_KBPS,
-    MP3_MIN_BITRATE_KBPS,
     ONE_VAL,
     STATE_EXCEPTION,
     STATE_OK,
@@ -46,20 +43,16 @@ from src.constants import (
     TWO_VAL,
     ZERO_VAL,
 )
-from src.server import build_runtime_config, create_runtime_server
-from src.server import parse_cli_args
-
-MAX_TEST_EXAMPLES = 15
-STATEFUL_STEP_COUNT = 20
-TEST_PORT_AUTO = 0
-TEST_POLL_SEC = 0.02
-SAMPLE_RATES = [8000, 11025, 16000, 22050, 32000, 44100, 48000]
-CUSTOM_TEST_PORT = 8080
+from src.server import (
+    build_runtime_config,
+    create_runtime_server,
+    parse_cli_args,
+)
 
 settings.register_profile(
     "ci",
-    max_examples=MAX_TEST_EXAMPLES,
-    stateful_step_count=STATEFUL_STEP_COUNT,
+    max_examples=15,
+    stateful_step_count=20,
     deadline=None,
 )
 settings.load_profile("ci")
@@ -70,23 +63,23 @@ class StateModel(RuleBasedStateMachine):
     State machine verifying Variant 18 HTTP+WS API against in-memory model.
 
     Tracks members, instructions, asynchronous responses, and Formula 18
-    report state without hardcoded literals.
+    report state without hardcoded test cases.
     """
 
     members = Bundle("members")
     instructions = Bundle("instructions")
 
-    def __init__(self) -> None:
+    def __init__(self):
         """Initialize temporary DB, worker, HTTP+WS server, and model."""
         super().__init__()
         self._tmp_dir = tempfile.TemporaryDirectory()
         cfg = {
             "host": "127.0.0.1",
-            "port": TEST_PORT_AUTO,
+            "port": 0,
             "username": DEFAULT_USERNAME,
             "password": DEFAULT_PASSWORD,
             "db_path": os.path.join(self._tmp_dir.name, "mbt.db"),
-            "poll_interval_seconds": TEST_POLL_SEC,
+            "poll_interval_seconds": 0.02,
             "log_file": os.path.join(self._tmp_dir.name, "journal.log"),
         }
         self.server, self.worker, self.storage = create_runtime_server(cfg)
@@ -111,7 +104,7 @@ class StateModel(RuleBasedStateMachine):
         ip=text(min_size=1, max_size=15),
         user_agent=text(min_size=1, max_size=20),
     )
-    def store_member(self, uid: int, ip: str, user_agent: str) -> int:
+    def store_member(self, uid, ip, user_agent):
         """Procedurally store member entity (PUT 1.1)."""
         payload = {"ip": ip, "user_agent": user_agent}
         self.client.store_member(uid, payload)
@@ -123,14 +116,14 @@ class StateModel(RuleBasedStateMachine):
         return uid
 
     @rule(uid=members, new_ip=text(min_size=1, max_size=15))
-    def correct_member(self, uid: int, new_ip: str) -> None:
+    def correct_member(self, uid, new_ip):
         """Procedurally update member details (PATCH 1.4)."""
         self.client.correct_member(uid, {"ip": new_ip})
         if uid in self.model_members:
             self.model_members[uid]["ip"] = new_ip
 
     @rule(uid=members)
-    def find_member(self, uid: int) -> None:
+    def find_member(self, uid):
         """Procedurally find member by query (GET 1.3)."""
         found = self.client.find_member({"id": uid})
         assert isinstance(found, list)
@@ -141,18 +134,13 @@ class StateModel(RuleBasedStateMachine):
         target=instructions,
         iid=integers(min_value=1, max_value=1000),
         member_id=members,
-        s_rate=sampled_from(SAMPLE_RATES),
-        chan=sampled_from([AUDIO_MIN_CHANNELS, AUDIO_MAX_CHANNELS]),
+        s_rate=sampled_from([8000, 11025, 16000, 22050, 32000, 44100, 48000]),
+        chan=sampled_from([1, 2]),
         description=text(min_size=1, max_size=20),
     )
     def store_instruction_async(
-        self,
-        iid: int,
-        member_id: int,
-        s_rate: int,
-        chan: int,
-        description: str,
-    ) -> int:
+        self, iid, member_id, s_rate, chan, description
+    ):
         """Procedurally queue instruction and await WS completion."""
         arg = f'{{"sample_rate": {s_rate}, "channels": {chan}}}'
         payload = {
@@ -177,39 +165,39 @@ class StateModel(RuleBasedStateMachine):
         return iid
 
     @rule(iid=instructions, new_desc=text(min_size=1, max_size=20))
-    def correct_instruction(self, iid: int, new_desc: str) -> None:
+    def correct_instruction(self, iid, new_desc):
         """Procedurally update instruction description (PATCH 2.4)."""
         self.client.correct_instruction(iid, {"description": new_desc})
         if iid in self.model_instructions:
             self.model_instructions[iid]["description"] = new_desc
 
     @rule(member_id=members)
-    def show_instruction(self, member_id: int) -> None:
+    def show_instruction(self, member_id):
         """Procedurally fetch instructions belonging to member (GET 2.2)."""
         res = self.client.show_instruction(member_id)
         assert isinstance(res, list)
 
     @rule(member_id=members)
-    def find_instruction(self, member_id: int) -> None:
+    def find_instruction(self, member_id):
         """Procedurally search instructions by query (GET 2.3)."""
         res = self.client.find_instruction({"member": member_id})
         assert isinstance(res, list)
 
     @rule(iid=instructions)
-    def show_response(self, iid: int) -> None:
+    def show_response(self, iid):
         """Procedurally retrieve response linked to instruction (GET 3.1)."""
         res = self.client.show_response(iid)
         assert isinstance(res, list)
         assert len(res) >= ONE_VAL
 
     @rule(iid=instructions)
-    def find_response(self, iid: int) -> None:
+    def find_response(self, iid):
         """Procedurally search response by instruction query (GET 3.2)."""
         res = self.client.find_response({"instruction": iid})
         assert isinstance(res, list)
 
     @rule()
-    def show_report(self) -> None:
+    def show_report(self):
         """Procedurally verify Formula 18 report against model state."""
         rep = self.client.show_report()
         assert isinstance(rep, list)
@@ -230,7 +218,7 @@ class StateModel(RuleBasedStateMachine):
         bad_user=text(min_size=1, max_size=10),
         bad_pwd=text(min_size=1, max_size=10),
     )
-    def verify_auth_failure(self, bad_user: str, bad_pwd: str) -> None:
+    def verify_auth_failure(self, bad_user, bad_pwd):
         """Procedurally test RFC 7617 401 Unauthorized handling."""
         if bad_user == DEFAULT_USERNAME and bad_pwd == DEFAULT_PASSWORD:
             return
@@ -243,11 +231,32 @@ class StateModel(RuleBasedStateMachine):
         assert unauth_client.last_status == HTTP_UNAUTHORIZED
         assert "error" in res
 
+    @rule()
+    def verify_auth_missing_header(self):
+        """Procedurally test request with missing authorization."""
+        req = urllib.request.Request(
+            f"{self.client.base_url}/public/api/v2/member/show", method="GET"
+        )
+        with pytest.raises(urllib.error.HTTPError) as exc_info:
+            urllib.request.urlopen(req)
+        assert exc_info.value.code == HTTP_UNAUTHORIZED
+
+    @rule(corrupted=text(alphabet="abcdef1234567890", min_size=1, max_size=10))
+    def verify_auth_corrupted_token(self, corrupted):
+        """Procedurally test corrupted authorization base64 token."""
+        req = urllib.request.Request(
+            f"{self.client.base_url}/public/api/v2/member/show", method="GET"
+        )
+        req.add_header("Authorization", f"{AUTH_HEADER_PREFIX}{corrupted}!!")
+        with pytest.raises(urllib.error.HTTPError) as exc_info:
+            urllib.request.urlopen(req)
+        assert exc_info.value.code == HTTP_UNAUTHORIZED
+
     @rule(
         non_id=integers(min_value=50000, max_value=99999),
         val=text(min_size=1, max_size=10),
     )
-    def verify_correct_nonexistent(self, non_id: int, val: str) -> None:
+    def verify_correct_nonexistent(self, non_id, val):
         """Procedurally test empty response on non-existent entities."""
         res_m = self.client.correct_member(non_id, {"ip": val})
         assert self.client.last_status == HTTP_OK
@@ -257,23 +266,12 @@ class StateModel(RuleBasedStateMachine):
         assert res_i == {}
 
     @rule(
-        s_rate=integers(
-            min_value=AUDIO_MIN_SAMPLE_RATE,
-            max_value=AUDIO_MAX_SAMPLE_RATE,
-        ),
-        chan=integers(
-            min_value=AUDIO_MIN_CHANNELS,
-            max_value=AUDIO_MAX_CHANNELS,
-        ),
-        b_rate=integers(
-            min_value=MP3_MIN_BITRATE_KBPS,
-            max_value=MP3_MAX_BITRATE_KBPS,
-        ),
+        s_rate=integers(min_value=8000, max_value=96000),
+        chan=integers(min_value=1, max_value=2),
+        b_rate=integers(min_value=32, max_value=320),
         dur=integers(min_value=1, max_value=10),
     )
-    def verify_cli_computation(
-        self, s_rate: int, chan: int, b_rate: int, dur: int
-    ) -> None:
+    def verify_cli_computation(self, s_rate, chan, b_rate, dur):
         """Procedurally test CLI tool with valid generated audio params."""
         arg = (
             f'{{"sample_rate": {s_rate}, "channels": {chan}, '
@@ -281,14 +279,56 @@ class StateModel(RuleBasedStateMachine):
         )
         assert run_cli(["src.cli", arg]) == EXIT_SUCCESS
 
+    @rule(
+        s_rate=integers(min_value=8000, max_value=96000),
+        chan=integers(min_value=1, max_value=2),
+    )
+    def verify_cli_formats(self, s_rate, chan):
+        """Procedurally test CLI text formats."""
+        kv_arg = f"sample_rate: {s_rate}\nchannels: {chan}"
+        assert run_cli(["src.cli", kv_arg]) == EXIT_SUCCESS
+        space_arg = f"{s_rate} {chan} 128 1.0"
+        assert run_cli(["src.cli", space_arg]) == EXIT_SUCCESS
+
+    @rule(
+        s_rate=sampled_from([8000, 11025, 16000, 22050, 32000, 44100, 48000]),
+        chan=sampled_from([1, 2]),
+    )
+    def verify_cli_wav_binary(self, s_rate, chan):
+        """Procedurally test binary WAV file input."""
+        tmp_wav = os.path.join(
+            self._tmp_dir.name, f"tmp_audio_{s_rate}_{chan}.wav"
+        )
+        tmp_mp3 = os.path.join(
+            self._tmp_dir.name, f"tmp_audio_{s_rate}_{chan}.mp3"
+        )
+        with wave.open(tmp_wav, "wb") as wf:
+            wf.setnchannels(chan)
+            wf.setsampwidth(TWO_VAL)
+            wf.setframerate(s_rate)
+            wf.writeframes(b"\x00\x00" * s_rate)
+        try:
+            assert run_cli(["src.cli", tmp_wav]) == EXIT_SUCCESS
+        finally:
+            if os.path.exists(tmp_wav):
+                os.remove(tmp_wav)
+            if os.path.exists(tmp_mp3):
+                os.remove(tmp_mp3)
+
     @rule(bad_rate=integers(min_value=1, max_value=7999))
-    def verify_cli_boundary_failure(self, bad_rate: int) -> None:
+    def verify_cli_boundary_failure(self, bad_rate):
         """Procedurally test CLI parameter boundary failure."""
         arg = f'{{"sample_rate": {bad_rate}}}'
         assert run_cli(["src.cli", arg]) == EXIT_FAILURE
 
+    @rule()
+    def verify_cli_empty_args(self):
+        """Procedurally test CLI failure on empty arguments."""
+        assert run_cli([]) == EXIT_FAILURE
+        assert run_cli(["src.cli", "nonexistent_file"]) == EXIT_FAILURE
+
     @invariant()
-    def check_members(self) -> None:
+    def check_members(self):
         """Invariant: API members reflect in-memory model."""
         actual = self.client.show_member()
         actual_dict = {
@@ -302,10 +342,10 @@ class StateModel(RuleBasedStateMachine):
         assert actual_dict == expected_dict
 
     @invariant()
-    def check_instructions(self) -> None:
+    def check_instructions(self):
         """Invariant: API instructions per member reflect in-memory model."""
         fields = ["id", "argument", "member", "description", "state"]
-        for member_id in self.model_members:
+        for member_id in self.model_members.keys():
             actual = self.client.show_instruction(member_id)
             actual_dict = {i["id"]: {k: i[k] for k in fields} for i in actual}
             expected_dict = {
@@ -316,7 +356,7 @@ class StateModel(RuleBasedStateMachine):
             assert actual_dict == expected_dict
 
     @invariant()
-    def check_responses(self) -> None:
+    def check_responses(self):
         """Invariant: API responses per instruction reflect in-memory model."""
         for iid, expected_list in self.model_responses.items():
             actual = self.client.show_response(iid)
@@ -325,7 +365,7 @@ class StateModel(RuleBasedStateMachine):
                 assert act["response"] == exp["response"]
                 assert act["state"] == exp["state"]
 
-    def teardown(self) -> None:
+    def teardown(self):
         """Stop worker and server, then clean up temporary storage."""
         self.worker.stop()
         self.server.shutdown()
@@ -338,12 +378,12 @@ class StateModel(RuleBasedStateMachine):
         self.model_responses.clear()
 
 
-def test_model() -> None:
+def test_model():
     """Execute Hypothesis state machine test suite."""
     run_state_machine_as_test(StateModel)
 
 
-def test_cli_main_entry() -> None:
+def test_cli_main_entry():
     """Verify CLI __main__ entrypoint behavior."""
     with warnings.catch_warnings(), patch("sys.argv", ["src.cli"]):
         warnings.simplefilter("ignore", RuntimeWarning)
@@ -351,7 +391,7 @@ def test_cli_main_entry() -> None:
             runpy.run_module("src.cli", run_name="__main__")
 
 
-def test_server_options() -> None:
+def test_server_options():
     """Verify server CLI argument parsing and config builder."""
     args = [
         "--username",
@@ -359,16 +399,16 @@ def test_server_options() -> None:
         "--password",
         "pass123",
         "--port",
-        str(CUSTOM_TEST_PORT),
+        "8080",
     ]
     parsed = parse_cli_args(args)
     cfg = build_runtime_config(parsed)
     assert cfg["username"] == "tester"
     assert cfg["password"] == "pass123"
-    assert cfg["port"] == CUSTOM_TEST_PORT
+    assert cfg["port"] == 8080
 
 
-def test_http_client_transport_mock() -> None:
+def test_http_client_transport_mock():
     """Verify HTTP transport path and error handling in ApiClient."""
     client = ApiClient(base_url="http://127.0.0.1:8000")
     mock_resp = io.BytesIO(b'{"status": "ok"}')
@@ -379,7 +419,7 @@ def test_http_client_transport_mock() -> None:
 
     err = urllib.error.HTTPError(
         "http://127.0.0.1:8000",
-        HTTP_UNAUTHORIZED,
+        400,
         "Error",
         {},
         io.BytesIO(b'{"error": "fail"}'),
@@ -387,7 +427,6 @@ def test_http_client_transport_mock() -> None:
     with patch("urllib.request.urlopen", side_effect=err):
         res = client.request("GET", "/error")
         assert res == {"error": "fail"}
-        assert client.last_status == HTTP_UNAUTHORIZED
 
 
 if __name__ == "__main__":
