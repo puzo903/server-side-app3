@@ -3,105 +3,55 @@
 ## 1. Общее описание
 
 Веб-приложение на базе Bottle и SQLite для асинхронного приёма, постановки
-в очередь и выполнения вычислительных задач (транскодирование и расчёт
-метрик WAV -> MP3 с помощью CLI-утилиты `src.cli`).
+в очередь и выполнения вычислительных задач (транскодирование WAV в MP3
+через `ffmpeg` и расчёт параметров аудио с помощью CLI-утилиты `src.cli`).
 
 Архитектура включает:
-- HTTP API (11 эндпоинтов с базовой аутентификацией RFC 7617).
-- Отдельный фоновый процесс (`BackgroundWorker`), периодически
-  опрашивающий БД по диаграмме последовательностей (рис. 36) и
-  журналирующий этапы работы в `journal.log`.
-- WebSocket-подсистему (`src/ws.py`) для мгновенной доставки статусов
-  задачи клиенту (`ApiClient.execute_instruction_async`).
+- HTTP API (11 маршрутов `/public/api/v2/...` с базовой аутентификацией
+  RFC 7617 и access-логированием запросов в консоль сервера).
+- Фоновый обработчик (`BackgroundWorker`), периодически опрашивающий БД
+  SQLite по UML-диаграмме последовательностей и журналирующий этапы
+  выполнения в `journal.log`.
+- WebSocket-подсистему (`src/ws.py`, RFC 6455) для доставки обновлений
+  статусов задачи клиенту (`ApiClient.execute_instruction_async`).
+- Интеграционные тесты (`tests/test_integration.py`) и тесты на основе
+  модели (`tests/test_model.py`, `hypothesis.stateful.RuleBasedStateMachine`).
 
 ## 2. Описание всех функций и настроек
 
-### Конфигурация (`config.json`)
-- `host` — адрес привязки сервера (по умолчанию `127.0.0.1`).
-- `port` — порт HTTP/WebSocket-сервера (по умолчанию `8000`).
-- `username`, `password` — учётные данные RFC 7617 Basic Auth.
-- `db_path` — путь к файлу базы данных SQLite (`app.db`).
-- `poll_interval_seconds` — параметр `N` (интервал ожидания в секундах
-  при пустой очереди задач).
-- `log_file` — имя файла журнала (`journal.log`).
+### Конфигурация (`config.json` и CLI-флаги `src.server`)
+- `host` (`--host`) — адрес привязки сервера (по умолчанию `127.0.0.1`).
+- `port` (`--port`) — порт HTTP/WebSocket-сервера (по умолчанию `8000`).
+- `username` (`-u`, `--username`), `password` (`-p`, `--password`) —
+  учётные данные RFC 7617 Basic Auth.
+- `db_path` (`--db-path`) — путь к файлу БД SQLite (по умолчанию `app.db`).
+- `poll_interval_seconds` (`--poll-interval`) — интервал ожидания `N`
+  в секундах при пустой очереди задач (по умолчанию `2`).
+- `log_file` — путь к файлу журнала воркера (по умолчанию `journal.log`).
+- `-c`, `--config` — путь к JSON-файлу конфигурации (по умолчанию `config.json`).
 
-### Основные модули (`src/`)
+### Структура проекта (`src/` и `tests/`)
 - `src/constants.py` — именованные константы (HTTP-коды, состояния задач
-  `pending`, `working`, `ok`, `exception`, параметры аудио и WebSocket).
-- `src/storage.py` — слой доступа к SQLite (`Member`, `Instruction`,
-  `Response`, отчёт по формуле 18).
-- `src/cli.py` — утилита командной строки для расчёта параметров и
-  конвертации WAV -> MP3.
-- `src/worker.py` — фоновый обработчик `BackgroundWorker` и журналирование
-  в `journal.log`.
+  `pending`, `working`, `ok`, `exception`, ограничения аудио и WebSocket).
+- `src/storage.py` — слой доступа к SQLite на чистом SQL (`Member`,
+  `Instruction`, `Response`, отчёт за 9 минут по формуле варианта 18).
+- `src/cli.py` — CLI-утилита расчёта метрик и конвертации WAV -> MP3.
+- `src/worker.py` — фоновый обработчик `BackgroundWorker` и запись в `journal.log`.
 - `src/app.py` — маршруты Bottle HTTP API (`PUT /public/api/v2/instruction/store/:id`
-  только сохраняет задачу без синхронного запуска).
-- `src/ws.py` — RFC 6455 WebSocket-сервер/клиент и `WsgiWebSocketServer`.
-- `src/client.py` — класс `ApiClient`, включая асинхронный метод
+  сохраняет задачу без синхронного запуска).
+- `src/ws.py` — RFC 6455 WebSocket-сервер/клиент, `WsgiWebSocketServer`
+  и логирование HTTP/WebSocket-запросов.
+- `src/client.py` — клиент `ApiClient`, включая асинхронный метод
   `execute_instruction_async(uid, data)`.
-- `src/server.py` — точка входа сервера с чтением `config.json` и CLI-флагов.
+- `src/server.py` — точка входа сервера с корректной остановкой по `Ctrl+C`.
+- `tests/test_integration.py` — сквозные интеграционные тесты API и CLI.
+- `tests/test_model.py` — MBT-тесты (`RuleBasedStateMachine`) на базе `hypothesis`.
 
 ## 3. Команды для сборки проекта и запуска тестов
 
-Установка зависимостей:
+### Linux / macOS (`Makefile` и `run.sh`)
 ```bash
 make install
-```
-
-Запуск сервера:
-```bash
-./run.sh
-```
-или:
-```bash
-make run
-```
-
-Запуск тестов и отчёта покрытия ветвей (`coverage`):
-```bash
+./run.sh        # или make run
 make test
 make coverage
-```
-
-## 4. Примеры использования
-
-### Пример 1 (JSON-параметры)
-```python
-from src.client import ApiClient
-
-client = ApiClient(base_url="http://127.0.0.1:8000")
-client.store_member(1, {"ip": "127.0.0.1", "user_agent": "demo"})
-res = client.execute_instruction_async(
-    101,
-    {
-        "argument": '{"sample_rate": 44100, "channels": 2, "bitrate_kbps": 128, "duration_sec": 2.0}',
-        "member": 1,
-        "description": "json-example",
-    },
-)
-print(res["instruction"]["state"], res["response"]["response"])
-```
-
-### Пример 2 (Key-Value формат)
-```python
-res = client.execute_instruction_async(
-    102,
-    {
-        "argument": "sample_rate: 48000\nchannels: 1\nbitrate_kbps: 192\nduration_sec: 1.5",
-        "member": 1,
-        "description": "kv-example",
-    },
-)
-```
-
-### Пример 3 (Формат с пробелами)
-```python
-res = client.execute_instruction_async(
-    103,
-    {
-        "argument": "22050 2 96 3.0",
-        "member": 1,
-        "description": "space-example",
-    },
-)
-```

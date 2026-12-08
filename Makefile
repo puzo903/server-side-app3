@@ -1,4 +1,5 @@
-PYTHON ?= python3
+PYTHON ?= $(if $(wildcard .venv/bin/python),.venv/bin/python,python3)
+CONFIG ?= config.json
 
 .PHONY: install run test coverage clean
 
@@ -6,13 +7,13 @@ install:
 	$(PYTHON) -m pip install -r requirements.txt
 
 run:
-	$(PYTHON) -m src.server --config config.json
+	PYTHONPATH=. $(PYTHON) -m src.server --config $(CONFIG)
 
 test:
-	$(PYTHON) -m pytest -v tests/
+	PYTHONPATH=. $(PYTHON) -m pytest -v tests/
 
 coverage:
-	$(PYTHON) -m coverage run --branch --source=src -m pytest -v tests/
+	PYTHONPATH=. $(PYTHON) -m coverage run --branch --source=src -m pytest -v tests/
 	$(PYTHON) -m coverage report -m
 
 clean:

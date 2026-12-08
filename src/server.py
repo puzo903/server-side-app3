@@ -118,13 +118,20 @@ def run_server(args: list[str] | None = None) -> None:
     """Initialize components and run server until interrupted."""
     cli_args = parse_cli_args(args if args is not None else sys.argv[ONE_VAL:])
     cfg = build_runtime_config(cli_args)
-    server, worker, _ = create_runtime_server(cfg)
+    server, worker, storage = create_runtime_server(cfg)
+    host, port = server.server_address
+    print(f"Listening on http://{host}:{port}/", flush=True)
+    print(f"SQLite storage: {cfg['db_path']}", flush=True)
+    print("Hit Ctrl-C to quit.", flush=True)
     worker.start()
     try:
         server.serve_forever()
+    except KeyboardInterrupt:
+        print("\nShutting down server...", flush=True)
     finally:
         worker.stop()
         server.server_close()
+        storage.close()
 
 
 if __name__ == "__main__":

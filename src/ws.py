@@ -23,6 +23,7 @@ from src.constants import (
     DEFAULT_USERNAME,
     HTTP_HEADER_END,
     HTTP_NOT_FOUND,
+    HTTP_SWITCHING_PROTOCOLS,
     HTTP_UNAUTHORIZED,
     ONE_VAL,
     STATE_EXCEPTION,
@@ -289,6 +290,24 @@ def _build_wsgi_environ(
 class CombinedRequestHandler(socketserver.BaseRequestHandler):
     """TCP handler routing requests to Bottle WSGI or WebSocket."""
 
+    def _log_request(
+        self,
+        method: str,
+        target: str,
+        proto: str,
+        status: str,
+        size: int,
+    ) -> None:
+        """Print HTTP/WebSocket access log line to server console."""
+        client_ip = self.client_address[ZERO_VAL]
+        ts = time.strftime("%d/%b/%Y %H:%M:%S")
+        code = status.split()[ZERO_VAL]
+        line = (
+            f'{client_ip} - - [{ts}] "'
+            f'{method} {target} {proto}" {code} {size}'
+        )
+        print(line, flush=True)
+
     def _parse_ws_id(self, target: str) -> int | None:
         """Extract instruction ID from WebSocket route path."""
         prefix = "/public/api/v2/ws/instruction/"
@@ -306,16 +325,24 @@ class CombinedRequestHandler(socketserver.BaseRequestHandler):
         )
         self.request.sendall(msg.encode("ascii"))
 
-    def _handle_ws(self, target: str, headers: dict[str, str]) -> None:
+    def _handle_ws(
+        self, target: str, proto: str, headers: dict[str, str]
+    ) -> None:
         """Perform RFC 6455 handshake and stream instruction updates."""
         srv = self.server
         auth_hdr = headers.get("authorization", "")
         if not verify_auth_header(auth_hdr, srv.username, srv.password):
             self._send_status(HTTP_UNAUTHORIZED, "Unauthorized")
+            self._log_request(
+                "WS", target, proto, str(HTTP_UNAUTHORIZED), ZERO_VAL
+            )
             return
         iid = self._parse_ws_id(target)
         if iid is None:
             self._send_status(HTTP_NOT_FOUND, "Not Found")
+            self._log_request(
+                "WS", target, proto, str(HTTP_NOT_FOUND), ZERO_VAL
+            )
             return
         accept_key = compute_accept_key(headers.get("sec-websocket-key", ""))
         handshake = (
@@ -325,6 +352,9 @@ class CombinedRequestHandler(socketserver.BaseRequestHandler):
             f"Sec-WebSocket-Accept: {accept_key}\r\n\r\n"
         )
         self.request.sendall(handshake.encode("ascii"))
+        self._log_request(
+            "WS", target, proto, str(HTTP_SWITCHING_PROTOCOLS), ZERO_VAL
+        )
         _stream_ws_updates(self.request, srv.storage, srv.broadcaster, iid)
 
     def handle(self) -> None:
@@ -334,7 +364,7 @@ class CombinedRequestHandler(socketserver.BaseRequestHandler):
             return
         method, target, proto, headers, body = parsed_req
         if headers.get("upgrade", "").lower() == "websocket":
-            self._handle_ws(target, headers)
+            self._handle_ws(target, proto, headers)
             return
         srv = self.server
         environ = _build_wsgi_environ(
@@ -355,6 +385,9 @@ class CombinedRequestHandler(socketserver.BaseRequestHandler):
         hdr_lines.append("Connection: close")
         raw_resp = ("\r\n".join(hdr_lines) + "\r\n\r\n").encode("ascii")
         self.request.sendall(raw_resp + payload)
+        self._log_request(
+            method, target, proto, status_holder[ZERO_VAL], len(payload)
+        )
 
 
 class WsgiWebSocketServer(socketserver.ThreadingMixIn, socketserver.TCPServer):
